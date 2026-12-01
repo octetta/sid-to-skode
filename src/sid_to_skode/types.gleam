@@ -107,6 +107,28 @@ pub type ConversionResult {
   )
 }
 
+pub type ConversionOptions {
+  ConversionOptions(
+    stereo: StereoMode,
+    dac_crunch: Bool,
+    sample_pan: Float,
+    use_scenes: Bool,
+    use_automation: Bool,
+    measure_length: Int,
+  )
+}
+
+pub type CutoffSweep {
+  CutoffSweep(
+    start_frame: Int,
+    end_frame: Int,
+    start_hz: Float,
+    end_hz: Float,
+    duration: Float,
+    auto_id: Int,
+  )
+}
+
 pub type SidCatalogInfo {
   SidCatalogInfo(
     title: String,
@@ -139,6 +161,8 @@ pub type Model {
     source_description: String,
     hvsc_path: Option(String),
     dac_crunch: Bool,
+    use_scenes: Bool,
+    use_automation: Bool,
   )
 }
 
@@ -171,6 +195,8 @@ pub type Msg {
   ConversionFailed(String)
   ToggleReplClicked
   ToggleDacCrunch
+  ToggleUseScenes
+  ToggleUseAutomation
   SeekStep(Int)
   AuditionSample(Int)
 }

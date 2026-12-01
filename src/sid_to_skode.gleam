@@ -26,7 +26,7 @@ import sid_to_skode/types.{
   RandomSidClicked, ResetClicked, ResumeClicked, SeekStep, SidFrame,
   StereoCustom, StereoHeadphone, StereoModeChanged, StereoMono, StereoWide,
   StopClicked, TabSelected, ToggleDacCrunch, ToggleLoop, ToggleReplClicked,
-  VoiceFrame, VoicePanChanged,
+  ToggleUseAutomation, ToggleUseScenes, VoiceFrame, VoicePanChanged,
 }
 import skode
 
@@ -271,6 +271,8 @@ pub fn init(_) -> #(Model, Effect(Msg)) {
       source_description: "",
       hvsc_path: None,
       dac_crunch: True,
+      use_scenes: False,
+      use_automation: False,
     )
 
   let effects =
@@ -283,17 +285,21 @@ pub fn init(_) -> #(Model, Effect(Msg)) {
   #(model, effects)
 }
 
+fn conversion_options_from_model(model: Model) -> types.ConversionOptions {
+  types.ConversionOptions(
+    ..converter.default_options(),
+    stereo: model.stereo_mode,
+    dac_crunch: model.dac_crunch,
+    sample_pan: model.sample_pan,
+    use_scenes: model.use_scenes,
+    use_automation: model.use_automation,
+  )
+}
+
 fn refresh_conversion_if_needed(model: Model) -> Model {
   case model.active_song {
     Some(song) -> {
-      case
-        converter.convert_song_full(
-          song,
-          model.stereo_mode,
-          model.dac_crunch,
-          model.sample_pan,
-        )
-      {
+      case converter.convert_song_advanced(song, conversion_options_from_model(model)) {
         Ok(conv) -> Model(..model, conversion: Some(conv))
         Error(_) -> model
       }
@@ -359,11 +365,9 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
         }
         Ok(song) -> {
           case
-            converter.convert_song_full(
+            converter.convert_song_advanced(
               song,
-              model.stereo_mode,
-              model.dac_crunch,
-              model.sample_pan,
+              conversion_options_from_model(model),
             )
           {
             Error(err) -> {
@@ -736,6 +740,56 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
       )
     }
 
+    ToggleUseScenes -> {
+      let next = !model.use_scenes
+      let updated =
+        Model(
+          ..model,
+          use_scenes: next,
+          status_text: case next {
+            True -> "Scenes (--scenes): ON for conversion"
+            False -> "Scenes (--scenes): OFF (monolithic default)"
+          },
+        )
+        |> refresh_conversion_if_needed()
+      let eff = case model.is_playing && option.is_some(model.active_song) {
+        True -> stop_effect()
+        False -> effect.none()
+      }
+      #(
+        case model.is_playing && option.is_some(model.active_song) {
+          True -> Model(..updated, is_playing: False, is_paused: False)
+          False -> updated
+        },
+        eff,
+      )
+    }
+
+    ToggleUseAutomation -> {
+      let next = !model.use_automation
+      let updated =
+        Model(
+          ..model,
+          use_automation: next,
+          status_text: case next {
+            True -> "Automation (--automation): ON for conversion"
+            False -> "Automation (--automation): OFF (discrete updates)"
+          },
+        )
+        |> refresh_conversion_if_needed()
+      let eff = case model.is_playing && option.is_some(model.active_song) {
+        True -> stop_effect()
+        False -> effect.none()
+      }
+      #(
+        case model.is_playing && option.is_some(model.active_song) {
+          True -> Model(..updated, is_playing: False, is_paused: False)
+          False -> updated
+        },
+        eff,
+      )
+    }
+
     SeekStep(step) -> {
       let valid_step = case model.conversion {
         Some(conv) -> int.max(0, int.min(step, conv.total_steps - 1))
@@ -788,6 +842,42 @@ fn view_header(model: Model) -> Element(Msg) {
       html.span([class("brand-tagline")], [text("C64 to Skred Synthesizer")]),
     ]),
     html.div([class("header-controls")], [
+      html.button(
+        [
+          class(case model.use_scenes {
+            True -> "btn btn-sm btn-dac-crunch active"
+            False -> "btn btn-sm btn-dac-crunch"
+          }),
+          event.on_click(ToggleUseScenes),
+          attribute.title(
+            "Toggle 8-lane scenes & measure deduplication (--scenes)",
+          ),
+        ],
+        [
+          text(case model.use_scenes {
+            True -> "Scenes: ON"
+            False -> "Scenes"
+          }),
+        ],
+      ),
+      html.button(
+        [
+          class(case model.use_automation {
+            True -> "btn btn-sm btn-dac-crunch active"
+            False -> "btn btn-sm btn-dac-crunch"
+          }),
+          event.on_click(ToggleUseAutomation),
+          attribute.title(
+            "Toggle continuous filter cutoff automation (--automation)",
+          ),
+        ],
+        [
+          text(case model.use_automation {
+            True -> "Auto: ON"
+            False -> "Auto"
+          }),
+        ],
+      ),
       html.div(
         [
           class("engine-status"),

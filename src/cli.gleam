@@ -44,6 +44,9 @@ pub type CliOptions {
     subtune: Int,
     stereo: StereoMode,
     dac_crunch: Bool,
+    scenes: Bool,
+    automation: Bool,
+    measure_length: Int,
     show_help: Bool,
     show_version: Bool,
   )
@@ -78,6 +81,18 @@ fn parse_cli_args(args: List(String), opts: CliOptions) -> CliOptions {
       parse_cli_args(rest, CliOptions(..opts, dac_crunch: True))
     ["--no-dac-crunch", ..rest] ->
       parse_cli_args(rest, CliOptions(..opts, dac_crunch: False))
+    ["--scenes", ..rest] ->
+      parse_cli_args(rest, CliOptions(..opts, scenes: True))
+    ["--no-scenes", ..rest] ->
+      parse_cli_args(rest, CliOptions(..opts, scenes: False))
+    ["--automation", ..rest] ->
+      parse_cli_args(rest, CliOptions(..opts, automation: True))
+    ["--no-automation", ..rest] ->
+      parse_cli_args(rest, CliOptions(..opts, automation: False))
+    ["--measure-len", len_str, ..rest] -> {
+      let len = result.unwrap(int.parse(len_str), opts.measure_length)
+      parse_cli_args(rest, CliOptions(..opts, measure_length: len))
+    }
     [arg, ..rest] -> {
       case string.starts_with(arg, "--output=") {
         True -> {
@@ -143,10 +158,17 @@ fn print_help() {
     <> "  --stereo <mode>             Stereo panning: mono | headphone | wide (default: headphone)\n"
     <> "  --dac-crunch                Enable 4-bit DAC crunch mode (bc6) for digi samples (default: on)\n"
     <> "  --no-dac-crunch             Disable 4-bit DAC crunch mode\n"
+    <> "  --scenes                    Generate 8-lane scenes with measure deduplication (for sk3 v4.2.0)\n"
+    <> "  --no-scenes                 Generate monolithic track patterns (default)\n"
+    <> "  --automation                Enable continuous automation sweeps for filter cutoff (for sk3 v4.2.0)\n"
+    <> "  --no-automation             Disable automation lanes (default: discrete frame updates)\n"
+    <> "  --measure-len <N>           Measure slice length in steps (default: 32)\n"
     <> "  -v, --version               Show version information\n"
     <> "  -h, --help                  Show this help message\n\n"
     <> "Examples:\n"
-    <> "  sid2skode commando.sid                    Convert to commando.sk (210s, headphone stereo)\n"
+    <> "  sid2skode commando.sid                    Convert to commando.sk (monolithic default)\n"
+    <> "  sid2skode commando.sid --scenes           Convert with 8-lane scenes & deduplication for sk3\n"
+    <> "  sid2skode commando.sid --automation       Convert with continuous automation sweeps\n"
     <> "  sid2skode commando.sid -t 120 -o out.sk   Convert 120 seconds to out.sk\n"
     <> "  sid2skode commando.sid -a 1               Convert subtune 1\n"
     <> "  sid2skode commando.sid --stereo wide      Convert with wide stereo panning\n"
@@ -205,6 +227,9 @@ pub fn main() {
         subtune: 0,
         stereo: StereoHeadphone,
         dac_crunch: True,
+        scenes: False,
+        automation: False,
+        measure_length: converter.scene_measure_length,
         show_help: False,
         show_version: False,
       ),
@@ -277,14 +302,17 @@ pub fn main() {
                 True -> Nil
               }
 
-              case
-                converter.convert_song_full(
-                  song,
-                  opts.stereo,
-                  opts.dac_crunch,
-                  0.0,
+              let conv_opts =
+                types.ConversionOptions(
+                  stereo: opts.stereo,
+                  dac_crunch: opts.dac_crunch,
+                  sample_pan: 0.0,
+                  use_scenes: opts.scenes,
+                  use_automation: opts.automation,
+                  measure_length: opts.measure_length,
                 )
-              {
+
+              case converter.convert_song_advanced(song, conv_opts) {
                 Error(conv_err) -> {
                   print_stderr("Conversion error: " <> conv_err <> "\n")
                   exit_process(1)

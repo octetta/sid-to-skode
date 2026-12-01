@@ -453,3 +453,173 @@ pub fn stream_and_range_coalesce_test() {
     "[v0 l0] x7",
   ])
 }
+
+pub fn continuous_filter_automation_sweep_test() {
+  // 5 frames:
+  // Frame 0: Filter off
+  // Frame 1: Lowpass on Voice 1, Cutoff 2000 (256)
+  // Frame 2: Cutoff 4000 (512)
+  // Frame 3: Cutoff 6000 (768)
+  // Frame 4: Cutoff 8000 (1024)
+  let sweep_dump =
+    "| Frame | Freq Note/Abs WF ADSR Pul | Freq Note/Abs WF ADSR Pul | Freq Note/Abs WF ADSR Pul | FCut RC Typ V |
++-------+---------------------------+---------------------------+---------------------------+---------------+
+|     0 | AF58  E-7 D8  15 0DFB 180 | 0000  C-0 80  43 0FC4 200 | 03A9  A-1 95  41 099F 180 | 0000 00 Off F |
+|     1 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... 196 | 2000 11 Low F |
+|     2 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... 1AC | 4000 11 Low F |
+|     3 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... 1C2 | 6000 11 Low F |
+|     4 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... 1D0 | 8000 11 Low F |
+"
+
+  let assert Ok(song) = dump_parser.parse_dump(sweep_dump, "Sweep Tune")
+  let sweeps = converter.detect_cutoff_sweeps(song.frames)
+  list.length(sweeps) |> should.equal(1)
+
+  let assert [sw, ..] = sweeps
+  sw.start_frame |> should.equal(1)
+  sw.end_frame |> should.equal(4)
+  sw.auto_id |> should.equal(100)
+
+  let opts =
+    types.ConversionOptions(
+      stereo: StereoHeadphone,
+      dac_crunch: True,
+      sample_pan: 0.0,
+      use_scenes: False,
+      use_automation: True,
+      measure_length: 32,
+    )
+  let assert Ok(res) = converter.convert_song_advanced(song, opts)
+
+  // Universal automation profile emission (sk3 v4.2.0)
+  string.contains(res.skode_text, "[ param target 1000.0; param dur 0.060; ramp cutoff target in dur linear ] 100 auto!")
+  |> should.be_true
+  string.contains(res.skode_text, "v0; 3 100 aa")
+  |> should.be_true
+
+  // Parameterized 3-arg automation trigger on voice 0
+  string.contains(res.skode_text, "v0 as3,")
+  |> should.be_true
+  string.contains(res.skode_text, ",0.060")
+  |> should.be_true
+
+  // AST roundtrip verification
+  let parsed = skode.parse_ops(res.skode_text)
+  { parsed != [] } |> should.be_true
+}
+
+pub fn automation_fallback_on_short_sweep_test() {
+  // Only 2 frames of cutoff movement (frame 1 to 2) -> does not meet >= 3 threshold
+  let short_dump =
+    "| Frame | Freq Note/Abs WF ADSR Pul | Freq Note/Abs WF ADSR Pul | Freq Note/Abs WF ADSR Pul | FCut RC Typ V |
++-------+---------------------------+---------------------------+---------------------------+---------------+
+|     0 | AF58  E-7 D8  15 0DFB 180 | 0000  C-0 80  43 0FC4 200 | 03A9  A-1 95  41 099F 180 | 0000 00 Off F |
+|     1 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... 196 | 2000 11 Low F |
+|     2 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... 1AC | 4000 11 Low F |
+"
+
+  let assert Ok(song) = dump_parser.parse_dump(short_dump, "Short Tune")
+  let sweeps = converter.detect_cutoff_sweeps(song.frames)
+  list.is_empty(sweeps) |> should.be_true
+
+  let opts =
+    types.ConversionOptions(
+      stereo: StereoHeadphone,
+      dac_crunch: True,
+      sample_pan: 0.0,
+      use_scenes: False,
+      use_automation: True,
+      measure_length: 32,
+    )
+  let assert Ok(res) = converter.convert_song_advanced(song, opts)
+
+  // Falls back gracefully: no auto! definition, uses discrete k updates
+  string.contains(res.skode_text, "100 auto!") |> should.be_false
+  string.contains(res.skode_text, "k1514.8") |> should.be_true
+  string.contains(res.skode_text, "k2999.6") |> should.be_true
+}
+
+pub fn measure_slicing_and_scene_deduplication_test() {
+  // Test measure slicing and pattern deduplication across two 4-step measures (measure_length = 4)
+  // Measure 0 (steps 0..3): Voice 1 plays note AF58 at step 0
+  // Measure 1 (steps 4..7): Voice 1 plays the IDENTICAL note AF58 at relative step 0 (global step 4)
+  let dedupe_dump =
+    "| Frame | Freq Note/Abs WF ADSR Pul | Freq Note/Abs WF ADSR Pul | Freq Note/Abs WF ADSR Pul | FCut RC Typ V |
++-------+---------------------------+---------------------------+---------------------------+---------------+
+|     0 | AF58  E-7 D8  15 0DFB 180 | 0000  C-0 80  43 0FC4 200 | 03A9  A-1 95  41 099F 180 | 0000 00 Off F |
+|     1 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | .... .. ... . |
+|     2 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | .... .. ... . |
+|     3 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | .... .. ... . |
+|     4 | AF58 (E-7 D8) 15 0DFB 180 | 0000 (C-0 80) 43 0FC4 200 | 03A9 (A-1 95) 41 099F 180 | .... .. ... . |
+|     5 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | .... .. ... . |
+|     6 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | .... .. ... . |
+|     7 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | .... .. ... . |
+"
+
+  let assert Ok(song) = dump_parser.parse_dump(dedupe_dump, "Dedupe Tune")
+  let opts =
+    types.ConversionOptions(
+      stereo: StereoHeadphone,
+      dac_crunch: True,
+      sample_pan: 0.0,
+      use_scenes: True,
+      use_automation: False,
+      measure_length: 4,
+    )
+
+  let assert Ok(res) = converter.convert_song_advanced(song, opts)
+
+  // Must contain scene definitions and automated chain
+  string.contains(res.skode_text, "scene_define 0") |> should.be_true
+  string.contains(res.skode_text, "scene_define 1") |> should.be_true
+  string.contains(res.skode_text, "0 1 1 scene_chain") |> should.be_true
+  string.contains(res.skode_text, "scene_chain") |> should.be_true
+
+  // Scene transport macros
+  string.contains(res.skode_text, "[play]: 0 scene_now;")
+  |> should.be_true
+  string.contains(res.skode_text, "[stop]: Z0 v0 l0 v1 l0 v2 l0 S-1;")
+  |> should.be_true
+
+  // Deduplication: Track 3 (Conductor) has empty pattern in both measure 0 and 1
+  // Scene 0 has pattern 3 for conductor, Scene 1 reuses pattern 3 for conductor!
+  string.contains(res.skode_text, "( 0 1 2 3 -1 -1 -1 127 ) scene_define 0")
+  |> should.be_true
+  string.contains(res.skode_text, "( 4 5 6 3 -1 -1 -1 127 ) scene_define 1")
+  |> should.be_true
+
+  // AST parse check
+  let parsed = skode.parse_ops(res.skode_text)
+  { parsed != [] } |> should.be_true
+}
+
+pub fn monolithic_fallback_when_scenes_disabled_test() {
+  let dump =
+    "| Frame | Freq Note/Abs WF ADSR Pul | Freq Note/Abs WF ADSR Pul | Freq Note/Abs WF ADSR Pul | FCut RC Typ V |
++-------+---------------------------+---------------------------+---------------------------+---------------+
+|     0 | AF58  E-7 D8  15 0DFB 180 | 0000  C-0 80  43 0FC4 200 | 03A9  A-1 95  41 099F 180 | 0000 00 Off F |
+|     1 | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | ....  ... ..  .. .... ... | .... .. ... . |
+"
+  let assert Ok(song) = dump_parser.parse_dump(dump, "Mono Fallback")
+  let opts =
+    types.ConversionOptions(
+      stereo: StereoHeadphone,
+      dac_crunch: True,
+      sample_pan: 0.0,
+      use_scenes: False,
+      use_automation: False,
+      measure_length: 32,
+    )
+
+  let assert Ok(res) = converter.convert_song_advanced(song, opts)
+
+  // Emits classic monolithic tracks
+  string.contains(res.skode_text, "y0") |> should.be_true
+  string.contains(res.skode_text, "y1") |> should.be_true
+  string.contains(res.skode_text, "y2") |> should.be_true
+  string.contains(res.skode_text, "y3") |> should.be_true
+  string.contains(res.skode_text, "y127") |> should.be_true
+  string.contains(res.skode_text, "[play]: Z0 Z! (0 1 2 3 127) Z>;")
+  |> should.be_true
+  string.contains(res.skode_text, "scene_define") |> should.be_false
+}

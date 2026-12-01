@@ -25,6 +25,57 @@ let playbackEndedCallback = null;
 let activeSongTotalSteps = 0;
 let lastReportedStep = -1;
 let loadedSongScript = null;
+let activeSceneMap = null;
+let activeSceneMeasureLen = 16;
+
+function parseSceneMetadata(script) {
+  if (typeof script !== "string" || !/scene_define/.test(script)) {
+    return { scenes: null, measureLen: 16 };
+  }
+  let measureLen = 16;
+  const lenMatch = script.match(/#\s*scene-measure-length:\s*(\d+)/);
+  if (lenMatch) {
+    const parsed = parseInt(lenMatch[1], 10);
+    if (parsed > 0) measureLen = parsed;
+  }
+  const scenes = new Map();
+  const re = /\(\s*([-\d\s]+)\)\s*scene_define\s+(\d+)/g;
+  let m;
+  while ((m = re.exec(script)) !== null) {
+    const tokens = m[1].trim().split(/\s+/).map((n) => parseInt(n, 10));
+    const sceneIdx = parseInt(m[2], 10);
+    // Lanes 0..3 hold voice/conductor patterns; lane 7 holds master conductor 127
+    scenes.set(sceneIdx, tokens.slice(0, 4).filter((pid) => !Number.isNaN(pid) && pid >= 0));
+  }
+  return scenes.size > 0 ? { scenes, measureLen } : { scenes: null, measureLen: 16 };
+}
+
+function buildSceneSeekCmd(step) {
+  const s = Math.max(0, Math.floor(step));
+  const sceneIdx = Math.floor(s / activeSceneMeasureLen);
+  const rel = s % activeSceneMeasureLen;
+  const pids = (activeSceneMap && activeSceneMap.get(sceneIdx)) || [];
+  const laneSeeks = pids.map((pid) => `y${pid} zg ${rel};`).join(" ");
+  return `${sceneIdx} scene_now; ${laneSeeks} y127 zg ${s};`;
+}
+
+function buildPlayCmd(startStep = 0) {
+  const s = Math.max(0, Math.floor(startStep));
+  if (activeSceneMap) {
+    const body = s > 0 ? buildSceneSeekCmd(s) : "0 scene_now;";
+    return `?ce!; 1 /cer; Z0; Z!; y127 yc1; ${body}`;
+  }
+  return s > 0
+    ? `?ce! /cer 1 Z0 Z! (0 1 2 3 127) Z>; y0 zg ${s}; y1 zg ${s}; y2 zg ${s}; y3 zg ${s}; y127 zg ${s};`
+    : `?ce! /cer 1 Z0 Z! (0 1 2 3 127) Z>`;
+}
+
+function buildLoopRestartCmd() {
+  if (activeSceneMap) {
+    return `?ce!; 1 /cer; Z!; y127 yc1; ${buildSceneSeekCmd(0)}`;
+  }
+  return "?ce! /cer 1 Z! (0 1 2 3 127) Z>; y0 zg 0; y1 zg 0; y2 zg 0; y3 zg 0; y127 zg 0;";
+}
 
 let siddumpFactory = null;
 
@@ -283,9 +334,11 @@ function normalizeCommand(rawCmd) {
   if (typeof cmd === "string") {
     const trimmed = cmd.trim().toLowerCase();
     if (trimmed === "stop") {
-      cmd = "/cer 0 Z0 O DQ ?ce!; v0 l0; v1 l0; v2 l0; S-1; y0 zg 0; y1 zg 0; y2 zg 0; y3 zg 0; y127 zg 0;";
+      cmd = activeSceneMap
+        ? "/cer 0 Z0 O DQ ?ce!; v0 l0; v1 l0; v2 l0; v3 l0; S-1; y127 zg 0;"
+        : "/cer 0 Z0 O DQ ?ce!; v0 l0; v1 l0; v2 l0; S-1; y0 zg 0; y1 zg 0; y2 zg 0; y3 zg 0; y127 zg 0;";
     } else if (trimmed === "play") {
-      cmd = "?ce! /cer 1 Z0 Z! (0 1 2 3 127) Z>";
+      cmd = buildPlayCmd(0);
     } else if (/^XM\s*(-?\d+)\s*,\s*0/i.test(cmd.trim())) {
       // Skred ring modulation disable requires XM-1, since sv.ring_amount is unused in DSP
       cmd = "XM-1";
@@ -421,8 +474,10 @@ function processBatchEvents(events) {
   for (let i = 0; i < events.length; i++) {
     const { t, p, s, id } = events[i];
 
-    // Real-time Step Tracking: event type 9 (SKRED_CONTROL_EVENT_PATTERN_STEP) on pattern 0
-    if (isPlaybackActive && t === 9 && p === 0) {
+    // Real-time Step Tracking: event type 9 (SKRED_CONTROL_EVENT_PATTERN_STEP)
+    // Monolithic mode tracks pattern 0; scene mode tracks master conductor 127
+    const stepPatternId = activeSceneMap ? 127 : 0;
+    if (isPlaybackActive && t === 9 && p === stepPatternId) {
       if (s !== lastReportedStep && s >= 0) {
         if (
           (lastReportedStep >= activeSongTotalSteps - 2 && s === 0 && activeSongTotalSteps > 2) ||
@@ -431,7 +486,7 @@ function processBatchEvents(events) {
           if (isLoopEnabled) {
             lastReportedStep = 0;
             pendingUiStep = 0;
-            executeSkredCommand("?ce! /cer 1 Z! (0 1 2 3 127) Z>; y0 zg 0; y1 zg 0; y2 zg 0; y3 zg 0; y127 zg 0;");
+            executeSkredCommand(buildLoopRestartCmd());
             if (playbackStepCallback) {
               playbackStepCallback(0, activeSongTotalSteps);
             }
@@ -451,7 +506,7 @@ function processBatchEvents(events) {
       if (isLoopEnabled) {
         lastReportedStep = 0;
         pendingUiStep = 0;
-        executeSkredCommand("?ce! /cer 1 Z! (0 1 2 3 127) Z>; y0 zg 0; y1 zg 0; y2 zg 0; y3 zg 0; y127 zg 0;");
+        executeSkredCommand(buildLoopRestartCmd());
         if (playbackStepCallback) {
           playbackStepCallback(0, activeSongTotalSteps);
         }
@@ -653,9 +708,12 @@ export function playSkode(script, steps, startStep = 0) {
   unlockAudio();
   ensureAudioContext();
 
-  const playSeqCmd = initialStep > 0
-    ? `?ce! /cer 1 Z0 Z! (0 1 2 3 127) Z>; y0 zg ${initialStep}; y1 zg ${initialStep}; y2 zg ${initialStep}; y3 zg ${initialStep}; y127 zg ${initialStep};`
-    : `?ce! /cer 1 Z0 Z! (0 1 2 3 127) Z>`;
+  const meta = parseSceneMetadata(script);
+  activeSceneMap = meta.scenes;
+  activeSceneMeasureLen = meta.measureLen;
+
+  const playSeqCmd = buildPlayCmd(initialStep);
+  const stepEnableCmd = activeSceneMap ? "y127 yc1;" : "y0 yc1;";
 
   if (useWorklet && workletNode) {
     if (loadedSongScript === script) {
@@ -664,7 +722,7 @@ export function playSkode(script, steps, startStep = 0) {
       executeSkredCommand(playSeqCmd);
     } else {
       executeSkredCommand("/cer 0 Z0 O DQ ?ce!; S-1; Y-1");
-      const followUp = "[song.sk] /ls; y0 yc1; V" + currentMasterVolume + "; " + playSeqCmd;
+      const followUp = `[song.sk] /ls; ${stepEnableCmd} V${currentMasterVolume}; ${playSeqCmd}`;
       workletNode.port.postMessage({ type: "script", script, cmd: followUp });
       loadedSongScript = script;
     }
@@ -692,12 +750,12 @@ export function playSkode(script, steps, startStep = 0) {
         try { M.FS.writeFile("/song.sk", script); } catch (e) {}
         try { M.FS.writeFile("song.sk", script); } catch (e) {}
         executeSkredCommand("[song.sk] /ls");
-        executeSkredCommand("y0 yc1;");
+        executeSkredCommand(stepEnableCmd);
         executeSkredCommand("V" + currentMasterVolume);
         executeSkredCommand(playSeqCmd);
       } else {
         executeSkredCommand(script);
-        executeSkredCommand("y0 yc1;");
+        executeSkredCommand(stepEnableCmd);
         executeSkredCommand("V" + currentMasterVolume);
         executeSkredCommand(playSeqCmd);
       }
@@ -715,14 +773,14 @@ export function pausePlayback() {
   if (!useWorklet) {
     stopWasmEventPump();
   }
-  executeSkredCommand("pause;");
+  executeSkredCommand(activeSceneMap ? "Z2 O;" : "pause;");
 }
 
 export function resumePlayback() {
   if (!isPlaybackActive) return;
   isPlaybackPaused = false;
   ensureAudioContext();
-  executeSkredCommand("resume;");
+  executeSkredCommand(activeSceneMap ? "Z3;" : "resume;");
   if (!useWorklet) {
     const M = getWasmModule();
     if (M) startWasmEventPump(M);
@@ -737,13 +795,21 @@ export function stopPlayback() {
     stopWasmEventPump();
   }
   ensureAudioContext();
-  executeSkredCommand("/cer 0 Z0 O DQ ?ce!; v0 l0; v1 l0; v2 l0; v3 l0; v4 l0; v5 l0; v6 l0; v7 l0; S-1; y0 zg 0; y1 zg 0; y2 zg 0; y3 zg 0; y127 zg 0;");
+  executeSkredCommand(
+    activeSceneMap
+      ? "/cer 0 Z0 O DQ ?ce!; v0 l0; v1 l0; v2 l0; v3 l0; v4 l0; v5 l0; v6 l0; v7 l0; S-1; y127 zg 0;"
+      : "/cer 0 Z0 O DQ ?ce!; v0 l0; v1 l0; v2 l0; v3 l0; v4 l0; v5 l0; v6 l0; v7 l0; S-1; y0 zg 0; y1 zg 0; y2 zg 0; y3 zg 0; y127 zg 0;"
+  );
 }
 
 export function seekToStep(step) {
   const s = Math.max(0, Math.floor(step));
   lastReportedStep = s;
-  executeSkredCommand(`y0 zg ${s}; y1 zg ${s}; y2 zg ${s}; y3 zg ${s}; y127 zg ${s};`);
+  if (activeSceneMap) {
+    executeSkredCommand(buildSceneSeekCmd(s));
+  } else {
+    executeSkredCommand(`y0 zg ${s}; y1 zg ${s}; y2 zg ${s}; y3 zg ${s}; y127 zg ${s};`);
+  }
 }
 
 let nextAuditionVoice = 4;
@@ -754,8 +820,12 @@ export function auditionSample(slot, script, samplePan = 0.0) {
 
   // If the script with wavetable definitions has not been loaded into Skred yet, load it now:
   if (script && loadedSongScript !== script) {
+    const meta = parseSceneMetadata(script);
+    activeSceneMap = meta.scenes;
+    activeSceneMeasureLen = meta.measureLen;
+    const stepEnableCmd = activeSceneMap ? "y127 yc1;" : "y0 yc1;";
     if (useWorklet && workletNode) {
-      const followUp = "[song.sk] /ls; y0 yc1;";
+      const followUp = `[song.sk] /ls; ${stepEnableCmd}`;
       workletNode.port.postMessage({ type: "script", script, cmd: followUp });
     } else {
       const M = getWasmModule();
@@ -766,7 +836,7 @@ export function auditionSample(slot, script, samplePan = 0.0) {
       } else {
         executeSkredCommand(script);
       }
-      executeSkredCommand("y0 yc1;");
+      executeSkredCommand(stepEnableCmd);
     }
     loadedSongScript = script;
   }

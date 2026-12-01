@@ -1,14 +1,17 @@
 //// Compiles parsed SID dumps into clean, idiomatic Skode 1.0.0 scripts.
 
-import gleam/dict
+import gleam/dict.{type Dict}
 import gleam/float
 import gleam/int
 import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/set
 import gleam/string
 import sid_to_skode/types.{
-  type ConversionResult, type DumpSong, type FilterFrame, type SidFrame,
-  type StereoMode, type VoiceFrame, ConversionResult, StereoCustom,
-  StereoHeadphone, StereoMono, StereoWide,
+  type ConversionOptions, type ConversionResult, type CutoffSweep,
+  type DumpSong, type FilterFrame, type SidFrame, type StereoMode,
+  type VoiceFrame, ConversionOptions, ConversionResult, CutoffSweep,
+  StereoCustom, StereoHeadphone, StereoMono, StereoWide,
 }
 
 pub fn make_range(start: Int, end: Int) -> List(Int) {
@@ -503,16 +506,293 @@ fn voice_filter_tokens(
   }
 }
 
+pub type SweepDir {
+  SweepUp
+  SweepDown
+}
+
+type SweepAcc {
+  SweepAcc(
+    current_run: List(#(Int, FilterFrame)),
+    dir: Option(SweepDir),
+    completed: List(CutoffSweep),
+    next_id: Int,
+  )
+}
+
+/// Detects continuous monotonic multi-frame filter cutoff sweeps (>= 3 frames).
+/// Conservative extraction: sweeps require stable filter mode, routing, and resonance.
+/// Any short or erratic jump falls back to discrete frame updates.
+pub fn detect_cutoff_sweeps(frames: List(SidFrame)) -> List(CutoffSweep) {
+  let initial = SweepAcc([], None, [], 100)
+  let final_acc =
+    list.fold(frames, initial, fn(acc, frame: SidFrame) {
+      let mode_int = filter_mode_int(frame.filter.mode_str)
+      let is_routed =
+        frame.filter.route_v1 || frame.filter.route_v2 || frame.filter.route_v3
+      let is_active = mode_int > 0 && is_routed
+
+      case is_active {
+        False -> {
+          let completed =
+            check_and_add_sweep(acc.current_run, acc.completed, acc.next_id)
+          let next_id = case list.length(completed) > list.length(acc.completed) {
+            True -> acc.next_id + 1
+            False -> acc.next_id
+          }
+          SweepAcc([], None, completed, next_id)
+        }
+        True -> {
+          case acc.current_run {
+            [] -> {
+              SweepAcc(
+                [#(frame.frame_index, frame.filter)],
+                None,
+                acc.completed,
+                acc.next_id,
+              )
+            }
+            [#(last_idx, last_ff), ..] -> {
+              let same_mode = filter_mode_int(last_ff.mode_str) == mode_int
+              let same_routing =
+                last_ff.route_v1 == frame.filter.route_v1
+                && last_ff.route_v2 == frame.filter.route_v2
+                && last_ff.route_v3 == frame.filter.route_v3
+              let same_res = last_ff.resonance == frame.filter.resonance
+
+              case same_mode && same_routing && same_res {
+                False -> {
+                  let completed =
+                    check_and_add_sweep(
+                      acc.current_run,
+                      acc.completed,
+                      acc.next_id,
+                    )
+                  let next_id = case
+                    list.length(completed) > list.length(acc.completed)
+                  {
+                    True -> acc.next_id + 1
+                    False -> acc.next_id
+                  }
+                  SweepAcc(
+                    [#(frame.frame_index, frame.filter)],
+                    None,
+                    completed,
+                    next_id,
+                  )
+                }
+                True -> {
+                  let diff = frame.filter.cutoff - last_ff.cutoff
+                  let jump_discontinuity = case acc.current_run {
+                    [_, #(_, prev_ff), ..] -> {
+                      let prev_diff = last_ff.cutoff - prev_ff.cutoff
+                      let abs_d = int.absolute_value(diff)
+                      let abs_p = int.absolute_value(prev_diff)
+                      abs_d > int.max(32, abs_p * 3)
+                      || abs_p > int.max(32, abs_d * 3)
+                    }
+                    _ -> False
+                  }
+                  case diff, jump_discontinuity {
+                    d, True if d != 0 -> {
+                      let completed =
+                        check_and_add_sweep(
+                          acc.current_run,
+                          acc.completed,
+                          acc.next_id,
+                        )
+                      let next_id = case
+                        list.length(completed) > list.length(acc.completed)
+                      {
+                        True -> acc.next_id + 1
+                        False -> acc.next_id
+                      }
+                      let new_dir = case d > 0 {
+                        True -> Some(SweepUp)
+                        False -> Some(SweepDown)
+                      }
+                      SweepAcc(
+                        [
+                          #(frame.frame_index, frame.filter),
+                          #(last_idx, last_ff),
+                        ],
+                        new_dir,
+                        completed,
+                        next_id,
+                      )
+                    }
+                    d, False if d > 0 -> {
+                      case acc.dir {
+                        Some(SweepUp) | None -> {
+                          SweepAcc(
+                            [
+                              #(frame.frame_index, frame.filter),
+                              ..acc.current_run
+                            ],
+                            Some(SweepUp),
+                            acc.completed,
+                            acc.next_id,
+                          )
+                        }
+                        Some(SweepDown) -> {
+                          let completed =
+                            check_and_add_sweep(
+                              acc.current_run,
+                              acc.completed,
+                              acc.next_id,
+                            )
+                          let next_id = case
+                            list.length(completed) > list.length(acc.completed)
+                          {
+                            True -> acc.next_id + 1
+                            False -> acc.next_id
+                          }
+                          SweepAcc(
+                            [
+                              #(frame.frame_index, frame.filter),
+                              #(last_idx, last_ff),
+                            ],
+                            Some(SweepUp),
+                            completed,
+                            next_id,
+                          )
+                        }
+                      }
+                    }
+                    d, False if d < 0 -> {
+                      case acc.dir {
+                        Some(SweepDown) | None -> {
+                          SweepAcc(
+                            [
+                              #(frame.frame_index, frame.filter),
+                              ..acc.current_run
+                            ],
+                            Some(SweepDown),
+                            acc.completed,
+                            acc.next_id,
+                          )
+                        }
+                        Some(SweepUp) -> {
+                          let completed =
+                            check_and_add_sweep(
+                              acc.current_run,
+                              acc.completed,
+                              acc.next_id,
+                            )
+                          let next_id = case
+                            list.length(completed) > list.length(acc.completed)
+                          {
+                            True -> acc.next_id + 1
+                            False -> acc.next_id
+                          }
+                          SweepAcc(
+                            [
+                              #(frame.frame_index, frame.filter),
+                              #(last_idx, last_ff),
+                            ],
+                            Some(SweepDown),
+                            completed,
+                            next_id,
+                          )
+                        }
+                      }
+                    }
+                    _, _ -> {
+                      let completed =
+                        check_and_add_sweep(
+                          acc.current_run,
+                          acc.completed,
+                          acc.next_id,
+                        )
+                      let next_id = case
+                        list.length(completed) > list.length(acc.completed)
+                      {
+                        True -> acc.next_id + 1
+                        False -> acc.next_id
+                      }
+                      SweepAcc(
+                        [#(frame.frame_index, frame.filter)],
+                        None,
+                        completed,
+                        next_id,
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    })
+
+  let final_completed =
+    check_and_add_sweep(
+      final_acc.current_run,
+      final_acc.completed,
+      final_acc.next_id,
+    )
+  list.reverse(final_completed)
+}
+
+fn check_and_add_sweep(
+  run_rev: List(#(Int, FilterFrame)),
+  completed: List(CutoffSweep),
+  auto_id: Int,
+) -> List(CutoffSweep) {
+  case list.length(run_rev) >= 3 {
+    False -> completed
+    True -> {
+      let run = list.reverse(run_rev)
+      case run {
+        [#(start_idx, start_ff), ..] -> {
+          case run_rev {
+            [#(end_idx, end_ff), ..] -> {
+              let cutoff_diff =
+                int.absolute_value(end_ff.cutoff - start_ff.cutoff)
+              case cutoff_diff >= 16 {
+                False -> completed
+                True -> {
+                  let start_hz = cutoff_to_hz(start_ff.cutoff)
+                  let end_hz = cutoff_to_hz(end_ff.cutoff)
+                  let duration = int.to_float(end_idx - start_idx) *. 0.020
+                  let sweep =
+                    CutoffSweep(
+                      start_frame: start_idx,
+                      end_frame: end_idx,
+                      start_hz: start_hz,
+                      end_hz: end_hz,
+                      duration: duration,
+                      auto_id: auto_id,
+                    )
+                  [sweep, ..completed]
+                }
+              }
+            }
+            [] -> completed
+          }
+        }
+        [] -> completed
+      }
+    }
+  }
+}
+
 /// Generates space-separated tokens for volume and filter changes on conductor track.
 fn generate_filter_step_tokens(
   ff: FilterFrame,
   tracker: FilterTracker,
   has_digi: Bool,
+  sweep_opt: Option(CutoffSweep),
+  in_active_sweep: Bool,
 ) -> #(List(String), FilterTracker) {
   let mode_int = filter_mode_int(ff.mode_str)
   let prev_mode_int = filter_mode_int(tracker.last_mode)
 
-  let cutoff_changed = ff.cutoff != tracker.last_cutoff
+  let cutoff_changed = case in_active_sweep {
+    True -> False
+    False -> ff.cutoff != tracker.last_cutoff
+  }
   let res_changed = ff.resonance != tracker.last_res
 
   let hz_str = format_float(cutoff_to_hz(ff.cutoff), 1)
@@ -561,7 +841,29 @@ fn generate_filter_step_tokens(
       drive_str,
     )
 
-  let filter_tokens = list.flatten([v0_toks, v1_toks, v2_toks])
+  let auto_tokens = case sweep_opt {
+    Some(sw) -> {
+      let end_str = format_float(sw.end_hz, 1)
+      let dur_str = format_float(sw.duration, 3)
+      let as_tok = "as3," <> end_str <> "," <> dur_str
+      let t0 = case ff.route_v1 {
+        True -> ["v0", as_tok]
+        False -> []
+      }
+      let t1 = case ff.route_v2 {
+        True -> ["v1", as_tok]
+        False -> []
+      }
+      let t2 = case ff.route_v3 {
+        True -> ["v2", as_tok]
+        False -> []
+      }
+      list.flatten([t0, t1, t2])
+    }
+    None -> []
+  }
+
+  let filter_tokens = list.flatten([v0_toks, v1_toks, v2_toks, auto_tokens])
 
   // Volume changes: per-voice amplitude 'a' is schedulable, while master 'V' is immediate-only.
   let vol_changed = ff.volume != tracker.last_vol
@@ -605,11 +907,25 @@ fn generate_filter_step_tokens(
   #(all_tokens, next_tracker)
 }
 
+pub fn default_options() -> ConversionOptions {
+  ConversionOptions(
+    stereo: StereoHeadphone,
+    dac_crunch: True,
+    sample_pan: 0.0,
+    use_scenes: False,
+    use_automation: False,
+    measure_length: scene_measure_length,
+  )
+}
+
 pub fn convert_song(
   song: DumpSong,
   stereo: StereoMode,
 ) -> Result(ConversionResult, String) {
-  convert_song_full(song, stereo, True, 0.0)
+  convert_song_advanced(
+    song,
+    ConversionOptions(..default_options(), stereo: stereo),
+  )
 }
 
 pub fn convert_song_with_options(
@@ -617,7 +933,14 @@ pub fn convert_song_with_options(
   stereo: StereoMode,
   dac_crunch: Bool,
 ) -> Result(ConversionResult, String) {
-  convert_song_full(song, stereo, dac_crunch, 0.0)
+  convert_song_advanced(
+    song,
+    ConversionOptions(
+      ..default_options(),
+      stereo: stereo,
+      dac_crunch: dac_crunch,
+    ),
+  )
 }
 
 pub fn convert_song_full(
@@ -625,6 +948,21 @@ pub fn convert_song_full(
   stereo: StereoMode,
   dac_crunch: Bool,
   sample_pan: Float,
+) -> Result(ConversionResult, String) {
+  convert_song_advanced(
+    song,
+    ConversionOptions(
+      ..default_options(),
+      stereo: stereo,
+      dac_crunch: dac_crunch,
+      sample_pan: sample_pan,
+    ),
+  )
+}
+
+pub fn convert_song_advanced(
+  song: DumpSong,
+  options: ConversionOptions,
 ) -> Result(ConversionResult, String) {
   let frame_count = song.frame_count
   case frame_count == 0 {
@@ -635,7 +973,7 @@ pub fn convert_song_full(
       let duration_seconds = int.to_float(frame_count) /. 50.0
 
       // Stereo positioning
-      let #(p0, p1, p2) = case stereo {
+      let #(p0, p1, p2) = case options.stereo {
         StereoHeadphone -> #("-0.6", "0.6", "0.0")
         StereoWide -> #("-1.0", "1.0", "0.0")
         StereoMono -> #("0.0", "0.0", "0.0")
@@ -646,7 +984,7 @@ pub fn convert_song_full(
         )
       }
 
-      let bc_suffix = case dac_crunch {
+      let bc_suffix = case options.dac_crunch {
         True -> " bc6"
         False -> ""
       }
@@ -703,7 +1041,7 @@ pub fn convert_song_full(
             <> " HS-1 NT 0"
             <> bc_suffix,
           "v3 [Digi Percussion] vt a-8 f440 t0.001,0.001,1.0,0.001 p"
-            <> format_float(sample_pan, 2),
+            <> format_float(options.sample_pan, 2),
         ]
         False -> [
           "S0 S1 S2",
@@ -722,7 +1060,75 @@ pub fn convert_song_full(
         ]
       }
 
+      // Continuous Automation Sweeps (Pass 1)
+      let sweeps = case options.use_automation {
+        True -> detect_cutoff_sweeps(song.frames)
+        False -> []
+      }
+
+      let sweep_starts =
+        list.fold(sweeps, dict.new(), fn(acc, sw) {
+          dict.insert(acc, sw.start_frame, sw)
+        })
+
+      let sweep_active_frames =
+        list.fold(sweeps, set.new(), fn(acc, sw) {
+          let active_indices = make_range(sw.start_frame + 1, sw.end_frame)
+          list.fold(active_indices, acc, fn(s, idx) { set.insert(s, idx) })
+        })
+
+      let auto_def_lines = case list.is_empty(sweeps) {
+        True -> []
+        False -> [
+          "# --- Universal Automation Lanes (sk3 v4.2.0) ---",
+          "# Shared parameterized filter cutoff sweep attached once per SID voice",
+          "[ param target 1000.0; param dur 0.060; ramp cutoff target in dur linear ] 100 auto!",
+          "v0; 3 100 aa",
+          "v1; 3 100 aa",
+          "v2; 3 100 aa",
+          "",
+        ]
+      }
+
       // Initial header
+      let scene_tracks_header = [
+        "",
+        "# Scenes and pattern assignments will manage step playback and downbeat alignment",
+        "# scene-measure-length: " <> int.to_string(options.measure_length),
+        "",
+        "# === THE MASTER CONDUCTOR (lane 7 of every scene) ===",
+        "# y127 spans the whole song: continuous step ticks + end-of-song event",
+        "y127 %1",
+        "yl " <> int.to_string(s_last + 1),
+        "[#] x " <> int.to_string(s_last),
+        case has_digi {
+          True -> "[v0 l0 v1 l0 v2 l0 v3 l0 ce 127 Z0] x"
+          False -> "[v0 l0 v1 l0 v2 l0 ce 127 Z0] x"
+        }
+          <> int.to_string(s_last),
+        "y127 yc1",
+        "",
+      ]
+      let mono_tracks_header = [
+          "",
+          "# Tracks setup: modulo 1 = advance 1 step per 50Hz tick",
+          "y0 %1",
+          "yl " <> int.to_string(s_last + 1),
+          "y1 %1",
+          "yl " <> int.to_string(s_last + 1),
+          "y2 %1",
+          "yl " <> int.to_string(s_last + 1),
+          "y3 %1",
+          "yl " <> int.to_string(s_last + 1),
+          "",
+          "# === THE MASTER CONDUCTOR ===",
+          "# y127 provides downbeat synchronization and song tracking",
+          "y127 %1",
+          "yl " <> int.to_string(s_last + 1),
+          "yp127",
+          "",
+        ]
+
       let init_header =
         list.flatten([
           [
@@ -730,7 +1136,7 @@ pub fn convert_song_full(
             "# Converted from: " <> song.title <> " (" <> song.author <> ")",
             "# Frames: " <> int.to_string(frame_count) <> " @ 50.0 Hz (PAL C64)",
             "# Duration: " <> format_duration(duration_seconds),
-            "# Generated for Skred v1.0.0",
+            "# Generated for Skred v4.2.0 / sk3",
             "# ==============================================================================",
             "",
             "# Master volume and 50 Hz tick rate: (125 BPM * 96 subdivision) / 240 = 50.0 Hz step clock",
@@ -762,32 +1168,14 @@ pub fn convert_song_full(
           digi_header_lines,
           [
             "# === INITIALIZATION ===",
-            case dac_crunch {
+            case options.dac_crunch {
               True ->
                 "# Clear voice state -- bc6 emulates MOS 6581/8580 non-linear 8-bit DAC crunch"
               False -> "# Clear voice state -- clean 24-bit floating point DSP"
             },
           ],
           init_voices,
-          [
-            "",
-            "# Tracks setup: modulo 1 = advance 1 step per 50Hz tick",
-            "y0 %1",
-            "yl " <> int.to_string(s_last + 1),
-            "y1 %1",
-            "yl " <> int.to_string(s_last + 1),
-            "y2 %1",
-            "yl " <> int.to_string(s_last + 1),
-            "y3 %1",
-            "yl " <> int.to_string(s_last + 1),
-            "",
-            "# === THE MASTER CONDUCTOR ===",
-            "# y127 provides downbeat synchronization and song tracking",
-            "y127 %1",
-            "yl " <> int.to_string(s_last + 1),
-            "yp127",
-            "",
-          ],
+          auto_def_lines,
         ])
 
       let digi_events_map = song.digi_events_map
@@ -835,8 +1223,6 @@ pub fn convert_song_full(
           let cur_time = int.to_float(step_idx) /. 50.0
           let updated_times = dict.insert(times, step_idx, cur_time)
 
-          // Step 0 must bind voice identity to each track
-
           // Voice 0 (modulated by V2, master to V1)
           let #(toks0, nt0) =
             generate_voice_step_tokens(frame.v1, t0, 2, 1, frame.v2.sync)
@@ -874,8 +1260,18 @@ pub fn convert_song_full(
           }
 
           // Conductor / Filter / Digi (Track 3)
+          let sweep_start_opt =
+            dict.get(sweep_starts, step_idx) |> option.from_result
+          let in_active_sweep = set.contains(sweep_active_frames, step_idx)
+
           let #(toks_f, ntf) =
-            generate_filter_step_tokens(frame.filter, tf, has_digi)
+            generate_filter_step_tokens(
+              frame.filter,
+              tf,
+              has_digi,
+              sweep_start_opt,
+              in_active_sweep,
+            )
 
           let digi_toks = case dict.get(digi_events_map, step_idx) {
             Ok(slot) -> [
@@ -910,98 +1306,401 @@ pub fn convert_song_full(
           )
         })
 
-      let s_last_str = int.to_string(s_last)
-
-      // Track 0
-      let t0_stop_voices = case has_digi {
-        True -> "[v0 l0 v1 l0 v2 l0 v3 l0 ce 127 Z0] x"
-        False -> "[v0 l0 v1 l0 v2 l0 ce 127 Z0] x"
+      // Measure Slicing & Pattern Deduplication (Pass 2). Falls back to the
+      // monolithic layout if scenes are disabled or the pattern ids would
+      // exceed what scene_define accepts.
+      let scene_result = case options.use_scenes {
+        True -> {
+          let #(pattern_defs, scene_defs, scene_chains, next_pid) =
+            build_scenes_and_patterns(
+              ch0_lines_rev,
+              ch1_lines_rev,
+              ch2_lines_rev,
+              cond_lines_rev,
+              total_steps,
+              options.measure_length,
+              has_digi,
+            )
+          case next_pid - 1 > max_scene_pattern_id {
+            True -> Error(Nil)
+            False -> Ok(#(pattern_defs, scene_defs, scene_chains))
+          }
+        }
+        False -> Error(Nil)
       }
-      let t0_text =
-        coalesce_step_entries(list.reverse(ch0_lines_rev))
-        |> list.prepend("[#] x " <> s_last_str)
-        |> list.append([t0_stop_voices <> s_last_str])
-        |> string.join("\n")
 
-      // Track 1
-      let t1_text =
-        coalesce_step_entries(list.reverse(ch1_lines_rev))
-        |> list.prepend("[#] x " <> s_last_str)
-        |> list.append(["[v1 l0] x" <> s_last_str])
-        |> string.join("\n")
+      case scene_result {
+        Ok(#(pattern_defs, scene_defs, scene_chains)) -> {
+          let track_blocks =
+            list.flatten([
+              [
+                "# ==============================================================================",
+                "# SEQUENCER PATTERNS (Deduplicated Measures)",
+                "# ==============================================================================",
+              ],
+              pattern_defs,
+              [
+                "# ==============================================================================",
+                "# SCENE DEFINITIONS (8-Lane Pattern Assignments)",
+                "# ==============================================================================",
+              ],
+              scene_defs,
+              [
+                "",
+                "# ==============================================================================",
+                "# AUTOMATED SCENE PROGRESSION (Arranger Chain)",
+                "# ==============================================================================",
+              ],
+              scene_chains,
+              [""],
+            ])
 
-      // Track 2
-      let t2_text =
-        coalesce_step_entries(list.reverse(ch2_lines_rev))
-        |> list.prepend("[#] x " <> s_last_str)
-        |> list.append(["[v2 l0] x" <> s_last_str])
-        |> string.join("\n")
+          let stop_cmds = case has_digi {
+            True -> "Z0 v0 l0 v1 l0 v2 l0 v3 l0 S-1"
+            False -> "Z0 v0 l0 v1 l0 v2 l0 S-1"
+          }
 
-      // Conductor / Filter Track 3
-      let cond_text =
-        coalesce_step_entries(list.reverse(cond_lines_rev))
-        |> list.prepend("[#] x " <> s_last_str)
-        |> string.join("\n")
+          let end_blocks = [
+            "# === END OF SONG HOOK ===",
+            "[" <> stop_cmds <> "] /ceb 4 127",
+            "",
+            "# === SCENE TRANSPORT MACROS ===",
+            "# The file does not start automatically. Type 'play' to begin, 'pause'/'resume' to pause/continue, and 'stop' to halt.",
+            "[play]: 0 scene_now;",
+            "[pause]: Z2 O;",
+            "[resume]: Z3;",
+            "[stop]: " <> stop_cmds <> ";",
+            "",
+          ]
 
-      let track_blocks = [
-        "# ==============================================================================",
-        "# TRACK 0 (Voice 1)",
-        "# ==============================================================================",
-        "y0",
-        t0_text,
-        "",
-        "# ==============================================================================",
-        "# TRACK 1 (Voice 2)",
-        "# ==============================================================================",
-        "y1",
-        t1_text,
-        "",
-        "# ==============================================================================",
-        "# TRACK 2 (Voice 3)",
-        "# ==============================================================================",
-        "y2",
-        t2_text,
-        "",
-        "# ==============================================================================",
-        "# CONDUCTOR TRACK (Filter & Volume Automation)",
-        "# ==============================================================================",
-        "y3",
-        cond_text,
-        "",
-      ]
+          let all_skode_lines =
+            list.flatten([
+              init_header,
+              scene_tracks_header,
+              track_blocks,
+              end_blocks,
+            ])
+          let full_skode = string.join(all_skode_lines, "\n")
 
-      // Stop & Play Macros matching Skred v1.0.0
-      let stop_cmds = case has_digi {
-        True -> "stop; v0 l0; v1 l0; v2 l0; v3 l0; S-1"
-        False -> "stop; v0 l0; v1 l0; v2 l0; S-1"
+          Ok(ConversionResult(
+            skode_text: full_skode,
+            total_steps: total_steps,
+            duration_seconds: duration_seconds,
+            step_times: step_times,
+          ))
+        }
+
+        Error(_) -> {
+          // Monolithic Single-Pattern Fallback
+          let s_last_str = int.to_string(s_last)
+
+          let t0_stop_voices = case has_digi {
+            True -> "[v0 l0 v1 l0 v2 l0 v3 l0 ce 127 Z0] x"
+            False -> "[v0 l0 v1 l0 v2 l0 ce 127 Z0] x"
+          }
+          let t0_text =
+            coalesce_step_entries(list.reverse(ch0_lines_rev))
+            |> list.prepend("[#] x " <> s_last_str)
+            |> list.append([t0_stop_voices <> s_last_str])
+            |> string.join("\n")
+
+          let t1_text =
+            coalesce_step_entries(list.reverse(ch1_lines_rev))
+            |> list.prepend("[#] x " <> s_last_str)
+            |> list.append(["[v1 l0] x" <> s_last_str])
+            |> string.join("\n")
+
+          let t2_text =
+            coalesce_step_entries(list.reverse(ch2_lines_rev))
+            |> list.prepend("[#] x " <> s_last_str)
+            |> list.append(["[v2 l0] x" <> s_last_str])
+            |> string.join("\n")
+
+          let cond_text =
+            coalesce_step_entries(list.reverse(cond_lines_rev))
+            |> list.prepend("[#] x " <> s_last_str)
+            |> string.join("\n")
+
+          let track_blocks = [
+            "# ==============================================================================",
+            "# TRACK 0 (Voice 1)",
+            "# ==============================================================================",
+            "y0",
+            t0_text,
+            "",
+            "# ==============================================================================",
+            "# TRACK 1 (Voice 2)",
+            "# ==============================================================================",
+            "y1",
+            t1_text,
+            "",
+            "# ==============================================================================",
+            "# TRACK 2 (Voice 3)",
+            "# ==============================================================================",
+            "y2",
+            t2_text,
+            "",
+            "# ==============================================================================",
+            "# CONDUCTOR TRACK (Filter & Volume Automation)",
+            "# ==============================================================================",
+            "y3",
+            cond_text,
+            "",
+          ]
+
+          let stop_cmds = case has_digi {
+            True -> "stop v0 l0 v1 l0 v2 l0 v3 l0 S-1"
+            False -> "stop v0 l0 v1 l0 v2 l0 S-1"
+          }
+          let play_cmds = "Z0 Z! (0 1 2 3 127) Z>"
+          let pause_cmds = "Z2 O"
+          let resume_cmds = "Z3"
+
+          let end_blocks = [
+            "# === PATTERN TRANSITIONS & END OF SONG HOOK ===",
+            "[" <> stop_cmds <> "] /ceb 4 127",
+            "",
+            "# === MACROS ===",
+            "# The file does not start automatically. Type 'play' to begin, 'pause'/'resume' to pause/continue, and 'stop' to halt.",
+            "[play]: " <> play_cmds <> ";",
+            "[pause]: " <> pause_cmds <> ";",
+            "[resume]: " <> resume_cmds <> ";",
+            "[stop]: " <> stop_cmds <> ";",
+            "",
+          ]
+
+          let all_skode_lines =
+            list.flatten([init_header, mono_tracks_header, track_blocks, end_blocks])
+          let full_skode = string.join(all_skode_lines, "\n")
+
+          Ok(ConversionResult(
+            skode_text: full_skode,
+            total_steps: total_steps,
+            duration_seconds: duration_seconds,
+            step_times: step_times,
+          ))
+        }
       }
-      let play_cmds = "Z0 Z! (0 1 2 3 127) Z>"
-      let pause_cmds = "Z2 O"
-      let resume_cmds = "Z3"
+    }
+  }
+}
 
-      let end_blocks = [
-        "# === PATTERN TRANSITIONS & END OF SONG HOOK ===",
-        "[" <> stop_cmds <> "] /ceb 4 127",
-        "",
-        "# === MACROS ===",
-        "# The file does not start automatically. Type 'play' to begin, 'pause'/'resume' to pause/continue, and 'stop' to halt.",
-        "[play]: " <> play_cmds <> ";",
-        "[pause]: " <> pause_cmds <> ";",
-        "[resume]: " <> resume_cmds <> ";",
-        "[stop]: " <> stop_cmds <> ";",
-        "",
+type PatternDedupeAcc {
+  PatternDedupeAcc(
+    dict: Dict(String, Int),
+    next_pid: Int,
+    defs_rev: List(String),
+  )
+}
+
+fn ensure_voice_prefix(
+  entries: List(#(Int, String)),
+  voice_tag: String,
+) -> List(#(Int, String)) {
+  case entries {
+    [] -> []
+    [#(step, body), ..rest] -> {
+      case string.starts_with(body, voice_tag <> " ") || body == voice_tag {
+        True -> entries
+        False -> [#(step, voice_tag <> " " <> body), ..rest]
+      }
+    }
+  }
+}
+
+fn build_scenes_and_patterns(
+  ch0_lines_rev: List(#(Int, String)),
+  ch1_lines_rev: List(#(Int, String)),
+  ch2_lines_rev: List(#(Int, String)),
+  cond_lines_rev: List(#(Int, String)),
+  total_steps: Int,
+  measure_length: Int,
+  has_digi: Bool,
+) -> #(List(String), List(String), List(String), Int) {
+  let m_len = case measure_length > 0 {
+    True -> measure_length
+    False -> 32
+  }
+
+  let num_measures = case total_steps % m_len == 0 {
+    True -> total_steps / m_len
+    False -> total_steps / m_len + 1
+  }
+
+  let ch0 = list.reverse(ch0_lines_rev)
+  let ch1 = list.reverse(ch1_lines_rev)
+  let ch2 = list.reverse(ch2_lines_rev)
+  let cond = list.reverse(cond_lines_rev)
+
+  let measure_indices = make_range(0, num_measures - 1)
+
+  let initial_dedupe = PatternDedupeAcc(dict.new(), 0, [])
+
+  let #(final_dedupe, scenes_rev, chains_rev) =
+    list.fold(measure_indices, #(initial_dedupe, [], []), fn(acc, m) {
+      let #(dedupe_state, scenes, chains) = acc
+      let start_step = m * m_len
+      let end_step = int.min({ m + 1 } * m_len - 1, total_steps - 1)
+      let len = end_step - start_step + 1
+      let is_last = m == num_measures - 1
+
+      // Track 0 (Voice 1)
+      let entries0 =
+        list.filter_map(ch0, fn(e) {
+          case e.0 >= start_step && e.0 <= end_step {
+            True -> Ok(#(e.0 - start_step, e.1))
+            False -> Error(Nil)
+          }
+        })
+      let entries0 = case is_last {
+        True -> {
+          let stop_str = case has_digi {
+            True -> "v0 l0 v1 l0 v2 l0 v3 l0 ce 127 Z0"
+            False -> "v0 l0 v1 l0 v2 l0 ce 127 Z0"
+          }
+          [#(len - 1, stop_str), ..list.reverse(entries0)]
+          |> list.reverse
+        }
+        False -> entries0
+      }
+      let entries0 = ensure_voice_prefix(entries0, "v0")
+      let body0 = coalesce_step_entries(entries0) |> string.join("\n")
+      let #(pid0, dedupe_state) =
+        get_or_create_pattern(0, m, len, body0, dedupe_state)
+
+      // Track 1 (Voice 2)
+      let entries1 =
+        list.filter_map(ch1, fn(e) {
+          case e.0 >= start_step && e.0 <= end_step {
+            True -> Ok(#(e.0 - start_step, e.1))
+            False -> Error(Nil)
+          }
+        })
+      let entries1 = case is_last {
+        True -> [#(len - 1, "v1 l0"), ..list.reverse(entries1)] |> list.reverse
+        False -> entries1
+      }
+      let entries1 = ensure_voice_prefix(entries1, "v1")
+      let body1 = coalesce_step_entries(entries1) |> string.join("\n")
+      let #(pid1, dedupe_state) =
+        get_or_create_pattern(1, m, len, body1, dedupe_state)
+
+      // Track 2 (Voice 3)
+      let entries2 =
+        list.filter_map(ch2, fn(e) {
+          case e.0 >= start_step && e.0 <= end_step {
+            True -> Ok(#(e.0 - start_step, e.1))
+            False -> Error(Nil)
+          }
+        })
+      let entries2 = case is_last {
+        True -> [#(len - 1, "v2 l0"), ..list.reverse(entries2)] |> list.reverse
+        False -> entries2
+      }
+      let entries2 = ensure_voice_prefix(entries2, "v2")
+      let body2 = coalesce_step_entries(entries2) |> string.join("\n")
+      let #(pid2, dedupe_state) =
+        get_or_create_pattern(2, m, len, body2, dedupe_state)
+
+      // Track 3 (Conductor / Filter / Digi)
+      let entries3 =
+        list.filter_map(cond, fn(e) {
+          case e.0 >= start_step && e.0 <= end_step {
+            True -> Ok(#(e.0 - start_step, e.1))
+            False -> Error(Nil)
+          }
+        })
+      let body3 = coalesce_step_entries(entries3) |> string.join("\n")
+      let #(pid3, dedupe_state) =
+        get_or_create_pattern(3, m, len, body3, dedupe_state)
+
+      // Scene definition (8-lane assignment: p0..p3 active, p4..p7 unused)
+      let scene_line =
+        "( "
+        <> int.to_string(pid0)
+        <> " "
+        <> int.to_string(pid1)
+        <> " "
+        <> int.to_string(pid2)
+        <> " "
+        <> int.to_string(pid3)
+        <> " -1 -1 -1 127 ) scene_define "
+        <> int.to_string(m)
+
+      // Automated scene chain
+      let chain_line = case is_last {
+        True -> int.to_string(m) <> " 1 -1 scene_chain"
+        False ->
+          int.to_string(m) <> " 1 " <> int.to_string(m + 1) <> " scene_chain"
+      }
+
+      #(dedupe_state, [scene_line, ..scenes], [chain_line, ..chains])
+    })
+
+  #(
+    list.reverse(final_dedupe.defs_rev),
+    list.reverse(scenes_rev),
+    list.reverse(chains_rev),
+    final_dedupe.next_pid,
+  )
+}
+
+/// Skred v4.2.0 supports pattern ids 0..4095 inside scene definitions.
+pub const max_scene_pattern_id = 4095
+
+/// Skred v4.2.0 honors lane pattern length (`yl`) for scene_chain transitions,
+/// allowing 32-step measures for full-length C64 tunes.
+pub const scene_measure_length = 32
+
+fn get_or_create_pattern(
+  track_idx: Int,
+  measure_idx: Int,
+  len: Int,
+  body: String,
+  acc: PatternDedupeAcc,
+) -> #(Int, PatternDedupeAcc) {
+  let key =
+    int.to_string(track_idx)
+    <> ":"
+    <> int.to_string(len)
+    <> "\n"
+    <> body
+
+  case dict.get(acc.dict, key) {
+    Ok(pid) -> #(pid, acc)
+    Error(_) -> {
+      let pid = acc.next_pid
+      let updated_dict = dict.insert(acc.dict, key, pid)
+      let s_last_pat = len - 1
+      let base_header = [
+        "# Pattern "
+          <> int.to_string(pid)
+          <> " (Track "
+          <> int.to_string(track_idx)
+          <> ", Measure "
+          <> int.to_string(measure_idx)
+          <> ", Length "
+          <> int.to_string(len)
+          <> ")",
+        "y" <> int.to_string(pid) <> " %1",
+        "yl " <> int.to_string(len),
+        "[#] x " <> int.to_string(s_last_pat),
       ]
-
-      let all_skode_lines =
-        list.flatten([init_header, track_blocks, end_blocks])
-      let full_skode = string.join(all_skode_lines, "\n")
-
-      Ok(ConversionResult(
-        skode_text: full_skode,
-        total_steps: total_steps,
-        duration_seconds: duration_seconds,
-        step_times: step_times,
-      ))
+      let pat_def = case body {
+        "" -> string.join(base_header, "\n")
+        _ -> string.join(list.append(base_header, [body]), "\n")
+      }
+      let updated_acc =
+        PatternDedupeAcc(
+          dict: updated_dict,
+          // Pattern 127 is reserved for the master conductor lane
+          next_pid: case pid + 1 == 127 {
+            True -> 128
+            False -> pid + 1
+          },
+          defs_rev: [pat_def, ..acc.defs_rev],
+        )
+      #(pid, updated_acc)
     }
   }
 }
